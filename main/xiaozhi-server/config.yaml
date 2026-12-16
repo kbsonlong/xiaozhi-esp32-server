@@ -369,6 +369,15 @@ ASR:
     # 识别语种：auto 自动检测；如需限制只识别中文可设为 zh，避免中文短句误判为韩文等。
     # SenseVoice 支持 zh、en、ja、ko、yue 等语种标记。
     language: auto
+  SpeechAnalyzerASR:
+    # macOS 本机 ASR（Apple SpeechAnalyzer，cicada-transcribe CLI 封装）
+    # 纯离线零成本：热启动 ~0.2s / 冷启动 ~2.2s，自动标点+数字归一化。
+    # 二进制编译：swiftc -o /Volumes/nfs/tools/cicada-transcribe transcribe.swift
+    type: speech_analyzer
+    transcribe_bin: /Volumes/nfs/tools/cicada-transcribe
+    output_dir: tmp/
+    # BCP-47 语言标签（默认中文）；en-US 等其它语种需系统已装对应听写模型
+    language: zh-CN
   FunASRServer:
     # 独立部署FunASR，使用FunASR的API服务，只需要五句话
     # 第一句：mkdir -p ./funasr-runtime-resources/models
@@ -783,9 +792,14 @@ VLLM:
     model_name: lite
     api_key: 你的api_key
 TTS:
-  # 当前支持的type为edge、doubao，可自行适配
+  SayTTS:
+    # macOS 本地语音合成（纯离线，默认）：基于 /usr/bin/say
+    type: say
+    voice: Tingting
+    output_dir: tmp/
+    # rate: 180  # 语速 words/min，留空=系统默认
   EdgeTTS:
-    # 定义TTS API类型
+    # 云端备选：selected_module.TTS 改回 EdgeTTS 即可切回
     type: edge
     voice: zh-CN-XiaoxiaoNeural
     output_dir: tmp/

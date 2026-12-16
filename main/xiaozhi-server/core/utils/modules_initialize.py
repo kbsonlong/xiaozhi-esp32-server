@@ -6,6 +6,35 @@ TAG = __name__
 logger = setup_logging()
 
 
+def _is_apple_silicon_mac() -> bool:
+    """Mac M 系列芯片检测（Apple Silicon = Darwin + arm64）"""
+    import platform
+
+    return platform.system() == "Darwin" and platform.machine() == "arm64"
+
+
+def resolve_asr_module(config) -> str:
+    """解析实际生效的 ASR 模块名。
+
+    优先级：config 显式 selected_module.ASR（强制切换）> 平台自动默认 > FunASR 兜底。
+    平台默认：Mac M 系列芯片（Apple Silicon）→ SpeechAnalyzerASR（纯本地、零常驻内存）。
+    """
+    selected = (config.get("selected_module") or {}).get("ASR")
+    if selected:  # 显式配置优先，强制生效
+        return selected
+    if _is_apple_silicon_mac():
+        asr_config = config.get("ASR") or {}
+        if "SpeechAnalyzerASR" in asr_config:
+            logger.bind(tag=TAG).info(
+                "检测到 Apple Silicon Mac 且未显式配置 ASR，默认使用 SpeechAnalyzerASR"
+            )
+            return "SpeechAnalyzerASR"
+        logger.bind(tag=TAG).warning(
+            "Apple Silicon Mac 平台默认 ASR 所需的 ASR.SpeechAnalyzerASR 配置缺失，回退 FunASR"
+        )
+    return selected or "FunASR"
+
+
 def initialize_modules(
     logger,
     config: Dict[str, Any],
@@ -92,7 +121,7 @@ def initialize_modules(
 
     # 初始化ASR模块
     if init_asr:
-        select_asr_module = config["selected_module"]["ASR"]
+        select_asr_module = resolve_asr_module(config)
         modules["asr"] = initialize_asr(config)
         if modules["asr"] is not None:
             logger.bind(tag=TAG).info(f"初始化组件: asr成功 {select_asr_module}")
@@ -117,7 +146,7 @@ def initialize_tts(config):
 
 
 def initialize_asr(config):
-    select_asr_module = config["selected_module"]["ASR"]
+    select_asr_module = resolve_asr_module(config)
     asr_type = (
         select_asr_module
         if "type" not in config["ASR"][select_asr_module]

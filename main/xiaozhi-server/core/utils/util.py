@@ -595,6 +595,10 @@ def check_asr_update(before_config, new_config):
     current_asr_module = before_config["selected_module"]["ASR"]
     new_asr_module = new_config["selected_module"]["ASR"]
 
+    # 留空=平台自动默认（resolve_asr_module 解析），不参与热更新比较
+    if not new_asr_module:
+        return False
+
     # 如果模块名称不同，就需要更新
     if current_asr_module != new_asr_module:
         return True
