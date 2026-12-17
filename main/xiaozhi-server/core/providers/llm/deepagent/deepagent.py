@@ -48,6 +48,14 @@ class _ServerToolBounce(Exception):
         super().__init__(f"server tool bounce: {name}")
 
 
+class _EscalateSignal(Exception):
+    """escalate 工具被 agent 调用时抛出：快慢分流，任务转慢通路（Notion 方案 §6）"""
+
+    def __init__(self, reason: str = ""):
+        self.reason = reason
+        super().__init__(f"escalate: {reason}")
+
+
 # JSON Schema type -> python type（仅覆盖工具参数常用类型）
 _SCHEMA_TYPE_MAP = {
     "string": str,
@@ -87,7 +95,9 @@ _VOICE_AGENT_SUFFIX = (
     "如需规划请静默完成。\n"
     "- 不要虚构工具执行结果：设备端工具（如播放音乐、设备控制）由服务端真实执行，"
     "你只能通过工具调用发起，等待结果后再回答。\n"
-    "- 服务端已注入的记忆与实时信息（系统提示中 [memory] 等部分）优先采信。"
+    "- 服务端已注入的记忆与实时信息（系统提示中 [memory] 等部分）优先采信。\n"
+    "- 诚实兜底（必须遵守）：遇到不确定、不会答、需要查资料或耗时较长的任务，"
+    "立即调用 escalate 工具转交慢通路处理，禁止编造答案。"
 )
 
 
@@ -101,8 +111,23 @@ class LLMProvider(LLMProviderBase):
         self.base_url = config.get("url") or config.get("base_url")
         self.api_key = config.get("api_key", "")
         self.temperature = float(config.get("temperature", 0.7) or 0.7)
-        # agent 循环上限：防止工具反复调用导致语音链路卡死
-        self.recursion_limit = int(config.get("recursion_limit", 16) or 16)
+        # agent 循环上限：语音回合预算内限 1-2 次工具调用（Notion 方案 §5）。
+        # 实测 deepagents 图每次模型调用耗 2 个 super-step（模型节点+中间件节点），
+        # 1 次工具调用+终答 ≈ 5 步，故默认 6 而非方案字面的 2（=2 时工具节点永远执行不到）
+        self.recursion_limit = int(config.get("recursion_limit", 6) or 6)
+        # ---- 快慢分流（Notion 方案 §5/§6）----
+        # escalate 工具：agent 自判升级到慢通路
+        self.enable_escalate = bool(config.get("enable_escalate", True))
+        # 升级时先播报的话术（不让用户干等）
+        self.escalate_ack = config.get("escalate_ack") or \
+            "好的，这个问题我要想一想，稍后告诉你。"
+        # 慢通路执行命令（如 hermes -z "{query}"）；留空 = 只播报 ack 不执行
+        self.escalate_command = config.get("escalate_command") or ""
+        self.escalate_timeout = int(config.get("escalate_timeout", 120) or 120)
+        # 规则预筛：命中即直通慢通路，跳过 slim agent（0 成本第一层漏斗）
+        self.slow_keywords = config.get("slow_keywords") or [
+            "帮我查一下", "帮我整理", "帮我对比", "帮我调研", "搜一搜",
+        ]
         self.system_prompt_suffix = config.get("system_prompt_suffix") or _VOICE_AGENT_SUFFIX
         # 降级开关：agent 链路失败时回退普通单轮流式（默认开启）
         self.enable_fallback = bool(config.get("enable_fallback", True))
@@ -125,6 +150,19 @@ class LLMProvider(LLMProviderBase):
 
     def _agent_stream(self, session_id, dialogue, functions, cancel_check):
         tools = self._bridge_tools(functions)
+        produced_text = False
+        # 第 1 层漏斗：规则预筛命中 → 直通慢通路，不进 slim agent
+        last_user = self._last_user_text(dialogue)
+        if self.enable_escalate and last_user:
+            for kw in self.slow_keywords or []:
+                if kw and kw in last_user:
+                    logger.bind(tag=TAG).info(
+                        f"规则预筛命中慢通路关键词[{kw}]: {last_user}"
+                    )
+                    yield from self._escalate_path(
+                        last_user, functions, cancel_check, "规则预筛"
+                    )
+                    return
         try:
             graph = self._build_graph(tools)
             langchain_msgs = self._convert_dialogue(dialogue)
@@ -143,6 +181,7 @@ class LLMProvider(LLMProviderBase):
                 text = self._chunk_text(chunk)
                 if not text:
                     continue
+                produced_text = True
                 if functions is not None:
                     yield (text, None)
                 else:
@@ -155,25 +194,106 @@ class LLMProvider(LLMProviderBase):
             yield (None, [{"id": bounce.call_id, "name": bounce.name,
                            "arguments": bounce.arguments}])
             return
+        except _EscalateSignal as esc:
+            # 第 2 层漏斗：agent 自判升级（recursion_limit 耗尽也归入此处语义）
+            yield from self._escalate_path(
+                last_user or esc.reason or "复杂任务", functions, cancel_check,
+                "agent 自判" if esc.reason else "recursion_limit 耗尽",
+            )
+            return
         except Exception as e:
+            from langgraph.errors import GraphRecursionError
+            if isinstance(e, GraphRecursionError):
+                if produced_text:
+                    # 答案已流出：deepagents 图在终答后仍可能多耗一步，
+                    # 视为回答完成，静默收尾，不再追加 escalate ack
+                    logger.bind(tag=TAG).debug(
+                        "recursion_limit 在终答后耗尽，回答已完整，直接收尾"
+                    )
+                    return
+                # 第 2 层漏斗兜底：循环预算耗尽且无产出 → 自动转慢通路
+                yield from self._escalate_path(
+                    last_user or "复杂任务", functions, cancel_check,
+                    "recursion_limit 耗尽",
+                )
+                return
             logger.bind(tag=TAG).error(f"deepagent 执行异常: {e}")
             if not self.enable_fallback:
                 raise
             # 降级：普通 OpenAI 兼容单轮流式，保证语音链路不中断
             yield from self._fallback_stream(dialogue, functions, cancel_check)
 
+    @staticmethod
+    def _last_user_text(dialogue) -> str:
+        for m in reversed(dialogue or []):
+            if m.get("role") == "user" and m.get("content"):
+                return m["content"]
+        return ""
+
+    def _escalate_path(self, query, functions, cancel_check, reason):
+        """慢通路：先播报 ack（不让用户干等），再执行 escalate_command（如配置）"""
+        logger.bind(tag=TAG).info(f"escalate 转慢通路({reason}): {query}")
+        ack = self.escalate_ack
+        yield (ack, None) if functions is not None else ack
+        if not self.escalate_command:
+            logger.bind(tag=TAG).warning(
+                "escalate_command 未配置，慢通路任务仅播报 ack，未实际执行"
+            )
+            return
+        cmd = self.escalate_command.replace("{query}", query)
+        try:
+            import subprocess
+            proc = subprocess.run(
+                cmd, shell=True, capture_output=True, text=True,
+                timeout=self.escalate_timeout,
+            )
+            out = (proc.stdout or proc.stderr or "").strip()
+            if out:
+                # 语音播报取尾部，避免 CLI 噪音前缀
+                result = out[-2000:]
+                if cancel_check and cancel_check():
+                    return
+                yield (result, None) if functions is not None else result
+        except Exception as e:
+            logger.bind(tag=TAG).error(f"escalate 慢通路执行失败: {e}")
+            fail = "对不起，这个问题我这次没能查到结果。"
+            yield (fail, None) if functions is not None else fail
+
     # ---------- 工具桥接 ----------
 
     def _bridge_tools(self, functions):
         """把 connection 传入的服务端函数包装成 agent 工具（direct_answer 为
-        connection 内部协议工具，不暴露给 agent）"""
+        connection 内部协议工具，不暴露给 agent）；另注入 escalate 快慢分流工具"""
         tools = []
         for func in functions or []:
             name = func.get("name")
             if not name or name == "direct_answer":
                 continue
             tools.append(self._make_bounce_tool(name, func))
+        if self.enable_escalate:
+            tools.append(self._make_escalate_tool())
         return tools
+
+    def _make_escalate_tool(self):
+        from langchain_core.tools import StructuredTool
+        from pydantic import create_model
+
+        args_model = create_model("escalate_args", reason=(str, ...))
+
+        def _escalate(reason: str):
+            raise _EscalateSignal(reason)
+
+        _escalate.__name__ = "escalate"
+        return StructuredTool.from_function(
+            func=_escalate,
+            name="escalate",
+            description=(
+                "当你不确定答案、需要查询更多资料、或任务耗时较长无法立即完成时调用。"
+                "调用后系统会把任务转交更强的慢通路处理，并先告知用户稍后回复。"
+                "禁止编造答案，不确定就用本工具。"
+            ),
+            args_schema=args_model,
+        )
 
     def _make_bounce_tool(self, name, func_descriptor):
         from langchain_core.tools import StructuredTool
