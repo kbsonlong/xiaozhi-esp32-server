@@ -628,6 +628,21 @@ VAD:
 LLM:
   # 所有openai类型均可以修改超参，以AliLLM为例
   # 当前支持的type为openai、dify、ollama，可自行适配
+  # DeepAgentLLM: 以 deepagents(LangGraph agent 循环) 为大脑的 provider
+  # 进程内运行、协议不变、不引入新服务；服务端函数自动桥接回 connection 原生
+  # function_call 链路执行；agent 链路异常自动降级为普通单轮流式
+  # 依赖: pip install deepagents langchain-openai
+  DeepAgentLLM:
+    type: deepagent
+    # 底层模型走 OpenAI 兼容端点（本地网关/云服务均可）
+    url: http://127.0.0.1:8000/v1
+    model_name: qwen-flash
+    api_key: 你的LLM API密钥
+    temperature: 0.7
+    # agent 循环步数上限，防止工具反复调用拖垮语音链路
+    recursion_limit: 16
+    # agent 链路异常时是否回退普通单轮流式（默认 true）
+    enable_fallback: true
   AliLLM:
     # 定义LLM API类型
     type: openai
