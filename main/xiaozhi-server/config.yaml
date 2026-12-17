@@ -642,15 +642,14 @@ LLM:
     # agent 循环步数上限：语音回合预算内限 1-2 次工具调用（快慢分流，耗尽自动转慢通路）
     # 注：deepagents 图每次模型调用耗 2 个 super-step，1 次工具调用+终答 ≈ 5 步，默认 6
     recursion_limit: 6
-    # ---- 快慢分流（escalate）----
+    # ---- 快慢分流（escalate → deepagents 完整形态，进程内闭环）----
     # 是否注入 escalate 工具，agent 自判升级到慢通路（默认 true）
     enable_escalate: true
     # 升级时先播报的话术，不让用户干等
     escalate_ack: 好的，这个问题我要想一想，稍后告诉你。
-    # 慢通路执行命令，{query} 为用户问题（如 hermes -z "{query}"）；留空只播报 ack
-    escalate_command: ""
-    # 慢通路执行超时（秒）
-    escalate_timeout: 120
+    # 慢通路循环预算：同模型更高步数完整执行（不引入外部 agent）；
+    # 服务端工具结果重入时续走慢通路，正常完成自动回快通路
+    slow_recursion_limit: 24
     # 规则预筛：用户消息命中即直通慢通路，跳过 slim agent
     slow_keywords:
       - 帮我查一下
