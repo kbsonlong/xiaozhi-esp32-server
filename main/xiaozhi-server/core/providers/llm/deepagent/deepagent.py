@@ -131,6 +131,23 @@ class LLMProvider(LLMProviderBase):
             "帮我查一下", "帮我整理", "帮我对比", "帮我调研", "搜一搜",
         ]
         self.system_prompt_suffix = config.get("system_prompt_suffix") or _VOICE_AGENT_SUFFIX
+        # ---- 语音切换 agent 模式（如中英互译训练）----
+        # 每个模式: name/on_keywords/off_keywords/ack_on/ack_off/prompt；
+        # 命中 on_keywords 进入模式（prompt 附加到 system prompt），off_keywords 退出
+        self.agent_modes = []
+        for m in config.get("agent_modes") or []:
+            if not isinstance(m, dict) or not m.get("name"):
+                continue
+            self.agent_modes.append({
+                "name": m["name"],
+                "on_keywords": [k for k in (m.get("on_keywords") or []) if k],
+                "off_keywords": [k for k in (m.get("off_keywords") or []) if k],
+                "ack_on": m.get("ack_on") or f"{m['name']} 模式已开启。",
+                "ack_off": m.get("ack_off") or f"{m['name']} 模式已关闭。",
+                "prompt": (m.get("prompt") or "").strip(),
+            })
+        # 会话当前模式: session_id -> mode name（per-session，连接断开即失效）
+        self._mode_sessions = {}
         # 降级开关：agent 链路失败时回退普通单轮流式（默认开启）
         self.enable_fallback = bool(config.get("enable_fallback", True))
         self._model = None
@@ -157,10 +174,17 @@ class LLMProvider(LLMProviderBase):
             yield from self._slow_agent_stream(
                 session_id, dialogue, functions, cancel_check)
             return
-        # 第 1 层漏斗：规则预筛命中 → 直通慢通路（仅对用户全新发言生效，
-        # 工具结果重入时末条消息 role=tool，不预筛）
+        # 第 0 层：语音模式切换（0 成本规则，先退后进；仅对用户全新发言生效）
         last_user = self._last_user_text(dialogue)
         last_role = dialogue[-1]["role"] if dialogue else ""
+        if last_role == "user" and last_user:
+            mode_ack, _ = self._detect_mode_switch(session_id, last_user)
+            if mode_ack:
+                yield (mode_ack, None) if functions is not None else mode_ack
+                return
+        mode_prompt = self._active_mode_prompt(session_id)
+        # 第 1 层漏斗：规则预筛命中 → 直通慢通路（仅对用户全新发言生效，
+        # 工具结果重入时末条消息 role=tool，不预筛）
         if (self.enable_escalate and last_role == "user" and last_user
                 and functions is not None):
             for kw in self.slow_keywords or []:
@@ -177,7 +201,7 @@ class LLMProvider(LLMProviderBase):
         tools = self._bridge_tools(functions)
         try:
             graph = self._build_graph(tools)
-            langchain_msgs = self._convert_dialogue(dialogue)
+            langchain_msgs = self._convert_dialogue(dialogue, mode_prompt)
             run_config = {"recursion_limit": self.recursion_limit}
             for chunk, _meta in graph.stream(
                 {"messages": langchain_msgs},
@@ -235,16 +259,18 @@ class LLMProvider(LLMProviderBase):
             if not self.enable_fallback:
                 raise
             # 降级：普通 OpenAI 兼容单轮流式，保证语音链路不中断
-            yield from self._fallback_stream(dialogue, functions, cancel_check)
+            yield from self._fallback_stream(
+                dialogue, functions, cancel_check, mode_prompt)
 
     def _slow_agent_stream(self, session_id, dialogue, functions, cancel_check):
         """慢通路：deepagents 完整形态闭环——同模型、更高循环预算、无 escalate
         工具（防自循环）。服务端工具仍走 bounce 交 connection 执行，此时保持
         slow 标记，工具结果重入后续走慢通路；正常完成则清除标记回快通路"""
+        mode_prompt = self._active_mode_prompt(session_id)
         tools = self._bridge_tools(functions, include_escalate=False)
         try:
             graph = self._build_graph(tools)
-            langchain_msgs = self._convert_dialogue(dialogue)
+            langchain_msgs = self._convert_dialogue(dialogue, mode_prompt)
             run_config = {"recursion_limit": self.slow_recursion_limit}
             for chunk, _meta in graph.stream(
                 {"messages": langchain_msgs},
@@ -278,7 +304,8 @@ class LLMProvider(LLMProviderBase):
             self._slow_sessions.discard(session_id)
             if not self.enable_fallback:
                 raise
-            yield from self._fallback_stream(dialogue, functions, cancel_check)
+            yield from self._fallback_stream(
+                dialogue, functions, cancel_check, mode_prompt)
 
     @staticmethod
     def _last_user_text(dialogue) -> str:
@@ -286,6 +313,44 @@ class LLMProvider(LLMProviderBase):
             if m.get("role") == "user" and m.get("content"):
                 return m["content"]
         return ""
+
+    # ---------- 语音切换 agent 模式 ----------
+
+    def _mode_by_name(self, name):
+        for m in self.agent_modes:
+            if m["name"] == name:
+                return m
+        return None
+
+    def _active_mode(self, session_id):
+        return self._mode_by_name(self._mode_sessions.get(session_id))
+
+    def _active_mode_prompt(self, session_id):
+        m = self._active_mode(session_id)
+        return m["prompt"] if m else ""
+
+    def _detect_mode_switch(self, session_id, text):
+        """语音模式切换判定（0 成本规则）。返回 (ack, mode_prompt)，
+        ack 非空表示命中切换指令，本轮直接播报 ack 收尾。
+        先退后进：避免「退出翻译模式」被 on 关键词「翻译模式」误吞"""
+        current = self._active_mode(session_id)
+        if current:
+            for kw in current["off_keywords"]:
+                if kw in text:
+                    self._mode_sessions.pop(session_id, None)
+                    logger.bind(tag=TAG).info(
+                        f"语音切换退出模式[{current['name']}]: {text}")
+                    return current["ack_off"], ""
+        for m in self.agent_modes:
+            if current and m["name"] == current["name"]:
+                continue
+            for kw in m["on_keywords"]:
+                if kw in text:
+                    self._mode_sessions[session_id] = m["name"]
+                    logger.bind(tag=TAG).info(
+                        f"语音切换进入模式[{m['name']}]: {text}")
+                    return m["ack_on"], m["prompt"]
+        return "", ""
 
     # ---------- 工具桥接 ----------
 
@@ -374,8 +439,9 @@ class LLMProvider(LLMProviderBase):
 
     # ---------- 消息转换 ----------
 
-    def _convert_dialogue(self, dialogue):
-        """xiaozhi dialogue -> langchain messages"""
+    def _convert_dialogue(self, dialogue, mode_prompt=""):
+        """xiaozhi dialogue -> langchain messages；mode_prompt 附加到 system
+        消息末尾（语音模式开启时注入模式行为约束）"""
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
         msgs = []
@@ -385,7 +451,8 @@ class LLMProvider(LLMProviderBase):
             if not content:
                 continue
             if role == "system":
-                msgs.append(SystemMessage(content + self.system_prompt_suffix))
+                msgs.append(SystemMessage(
+                    content + self.system_prompt_suffix + mode_prompt))
             elif role == "assistant":
                 msgs.append(AIMessage(content))
             elif role == "tool":
@@ -426,7 +493,8 @@ class LLMProvider(LLMProviderBase):
 
     # ---------- 降级路径 ----------
 
-    def _fallback_stream(self, dialogue, functions, cancel_check):
+    def _fallback_stream(self, dialogue, functions, cancel_check,
+                         mode_prompt=""):
         """agent 链路失败时，用 openai SDK 做单轮流式（与 MagpieLLM 行为一致）"""
         import openai
 
@@ -435,7 +503,9 @@ class LLMProvider(LLMProviderBase):
             api_key=self.api_key or "empty", base_url=self.base_url
         )
         messages = [
-            {"role": m.get("role"), "content": m.get("content") or ""}
+            {"role": m.get("role"),
+             "content": (m.get("content") or "") + (
+                 mode_prompt if m.get("role") == "system" else "")}
             for m in dialogue or []
             if m.get("content")
         ]
