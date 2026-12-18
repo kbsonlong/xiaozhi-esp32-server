@@ -33,7 +33,8 @@ def _load_deepagents():
     except ImportError as e:
         raise RuntimeError(
             "DeepAgentLLM 需要 deepagents 运行环境，请先安装: "
-            "pip install deepagents langchain-openai "
+            "pip install -r requirements-deepagent.txt "
+            "（deepagents 全版本要求 Python>=3.11）"
             f"(导入失败原因: {e})"
         ) from e
 

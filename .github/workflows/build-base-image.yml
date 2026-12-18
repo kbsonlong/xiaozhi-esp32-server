@@ -28,7 +28,9 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.TOKEN }}
+          # GITHUB_TOKEN 由 Actions 自动注入，配合上面的 packages: write
+          # 即可推送 GHCR；自定义 secret TOKEN 本仓库未配置，登录必失败
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push server-base
         uses: docker/build-push-action@v6
