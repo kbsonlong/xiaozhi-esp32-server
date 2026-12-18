@@ -126,7 +126,7 @@ docker rmi ghcr.nju.edu.cn/xinnan-tech/xiaozhi-esp32-server:server_latest
 
 ```
 conda remove -n xiaozhi-esp32-server --all -y
-conda create -n xiaozhi-esp32-server python=3.10 -y
+conda create -n xiaozhi-esp32-server python=3.12 -y
 conda activate xiaozhi-esp32-server
 
 # 添加清华源通道

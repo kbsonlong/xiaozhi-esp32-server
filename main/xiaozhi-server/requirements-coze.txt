@@ -1,0 +1,8 @@
+# -*- coding:utf-8 -*-
+# Coze 官方 SDK 选配依赖（Coze LLM / CozeCnTTS provider 使用）。
+#
+# 注意：cozepy 元数据声明 websockets<15，与 deepagents 全链
+# （langsmith>=0.16.12 要求 websockets>=15）互斥，无法与主 requirements
+# 共存安装。Coze provider 为选配模块，需要时在独立环境安装：
+#   pip install -r requirements-coze.txt
+cozepy==0.20.0
