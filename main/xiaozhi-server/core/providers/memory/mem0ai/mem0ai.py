@@ -30,10 +30,15 @@ class MemoryProvider(MemoryProviderBase):
             logger.bind(tag=TAG).error(f"详细错误: {traceback.format_exc()}")
             self.use_mem0 = False
 
-    async def save_memory(self, msgs, session_id=None):
+    async def save_memory(self, msgs, session_id=None, role_id=None,
+                          speaker=None):
         try:
             if self.use_mem0 and len(msgs) >= 2:
                 # Format the content as a message list for mem0
+                # 个人 scope 只写该说话人的 user 轮次及其 assistant 回复，
+                # 避免他人对话泄漏进个人记忆；设备级保持全量
+                personal = role_id is not None
+                keep = True
                 messages = []
                 for message in msgs:
                     if message.role == "system":
@@ -43,6 +48,12 @@ class MemoryProvider(MemoryProviderBase):
                         continue
 
                     content = message.content
+
+                    if personal and message.role == "user":
+                        msg_speaker = getattr(message, "speaker", None)
+                        keep = bool(speaker) and (msg_speaker or "") == speaker
+                    if personal and not keep:
+                        continue
 
                     if content is None:
                         continue
@@ -61,7 +72,7 @@ class MemoryProvider(MemoryProviderBase):
                     messages.append({"role": message.role, "content": content})
 
                 result = await asyncio.to_thread(
-                    self.client.add, messages, user_id=self.role_id
+                    self.client.add, messages, user_id=self._scope_key(role_id)
                 )
                 logger.bind(tag=TAG).debug(f"Save memory result: {result}")
         except Exception as e:
@@ -69,14 +80,14 @@ class MemoryProvider(MemoryProviderBase):
 
         return None
 
-    async def query_memory(self, query: str) -> str:
+    async def query_memory(self, query: str, role_id=None) -> str:
         if not self.use_mem0:
             return ""
         try:
             if not getattr(self, "role_id", None):
                 return ""
 
-            filters = {"user_id": self.role_id}
+            filters = {"user_id": self._scope_key(role_id)}
 
             search_query = query
             try:

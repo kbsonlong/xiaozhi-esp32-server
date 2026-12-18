@@ -170,7 +170,7 @@ def test_cancellation_before_first_chunk_closes_stream_without_history_or_last(r
 
 def test_cancel_during_memory_wait_is_preserved(monkeypatch):
     conn = _make_conn(["不能复活"])
-    conn.memory = SimpleNamespace(query_memory=lambda query: None)
+    conn.memory = SimpleNamespace(query_memory=lambda query, role_id=None: None)
     conn.loop = None
 
     def result():

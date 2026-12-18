@@ -101,6 +101,8 @@ class MemoryProvider(MemoryProviderBase):
         self.short_memory = ""
         self.save_to_file = True
         self.memory_path = get_project_dir() + "data/.memory.yaml"
+        # 个人 scope 摘要缓存：scope_key -> 摘要文本（设备级走 self.short_memory）
+        self.scope_memories = {}
         self.load_memory(summary_memory)
 
     def init_memory(
@@ -132,7 +134,19 @@ class MemoryProvider(MemoryProviderBase):
         with open(self.memory_path, "w", encoding="utf-8") as f:
             yaml.dump(all_memory, f, allow_unicode=True)
 
-    async def save_memory(self, msgs, session_id=None):
+    def _persist_scope(self, scope_key, summary_text):
+        """把某个 scope 的摘要写入共享 YAML（设备级 role_id 或个人级
+        ``{device_id}:{speaker}``）。scope key 直接作存储键，不做解析。"""
+        all_memory = {}
+        if os.path.exists(self.memory_path):
+            with open(self.memory_path, "r", encoding="utf-8") as f:
+                all_memory = yaml.safe_load(f) or {}
+        all_memory[scope_key] = summary_text
+        with open(self.memory_path, "w", encoding="utf-8") as f:
+            yaml.dump(all_memory, f, allow_unicode=True)
+
+    async def save_memory(self, msgs, session_id=None, role_id=None,
+                          speaker=None):
         # 打印使用的模型信息
         model_info = getattr(self.llm, "model_name", str(self.llm.__class__.__name__))
         logger.bind(tag=TAG).debug(f"使用记忆保存模型: {model_info}")
@@ -147,8 +161,18 @@ class MemoryProvider(MemoryProviderBase):
         if len(msgs) < 2:
             return None
 
+        # 按说话人过滤出本轮 scope 的对话：个人 scope 只取该说话人的
+        # user 轮次及其 assistant 回复；设备级（role_id 为 None）保持全量。
+        # speaker 由调用方显式传入，不在 Provider 里解析 scope key
+        personal = role_id is not None
+        keep = True
         msgStr = ""
         for msg in msgs:
+            if personal and msg.role == "user":
+                msg_speaker = getattr(msg, "speaker", None)
+                keep = bool(speaker) and (msg_speaker or "") == speaker
+            if personal and not keep:
+                continue
             content = msg.content
 
             # Extract content from JSON format if present (for ASR with emotion/language tags)
@@ -165,9 +189,19 @@ class MemoryProvider(MemoryProviderBase):
                 msgStr += f"User: {content}\n"
             elif msg.role == "assistant":
                 msgStr += f"Assistant: {content}\n"
-        if self.short_memory and len(self.short_memory) > 0:
+        # 个人 scope 下若该说话人没有任何轮次，跳过 LLM 总结（无内容可存）
+        if personal and "User:" not in msgStr:
+            logger.bind(tag=TAG).debug(
+                f"个人 scope {role_id} 本轮无该说话人消息，跳过保存"
+            )
+            return None
+        # 个人 scope 叠加自己此前scope的摘要，不掺入设备级摘要
+        prev_summary = (
+            self.scope_memories.get(role_id) if personal else self.short_memory
+        )
+        if prev_summary and len(prev_summary) > 0:
             msgStr += "历史记忆：\n"
-            msgStr += self.short_memory
+            msgStr += prev_summary
 
         # 当前时间
         time_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -183,8 +217,12 @@ class MemoryProvider(MemoryProviderBase):
                 )
                 json_str = extract_json_data(result)
                 json.loads(json_str)  # 检查json格式是否正确
-                self.short_memory = json_str
-                self.save_memory_to_file()
+                if personal:
+                    self.scope_memories[role_id] = json_str
+                    self._persist_scope(role_id, json_str)
+                else:
+                    self.short_memory = json_str
+                    self.save_memory_to_file()
             except Exception as e:
                 logger.bind(tag=TAG).error(f"Error in saving memory: {e}")
         else:
@@ -195,7 +233,18 @@ class MemoryProvider(MemoryProviderBase):
             f"Save memory successful - Role: {self.role_id}, Session: {session_id}"
         )
 
-        return self.short_memory
+        return prev_summary if personal else self.short_memory
 
-    async def query_memory(self, query: str) -> str:
-        return self.short_memory
+    async def query_memory(self, query: str, role_id=None) -> str:
+        if role_id is None:
+            return self.short_memory
+        # 个人 scope：优先实例内缓存，再读共享 YAML 中该 scope 的条目
+        if role_id in self.scope_memories:
+            return self.scope_memories[role_id]
+        if os.path.exists(self.memory_path):
+            with open(self.memory_path, "r", encoding="utf-8") as f:
+                all_memory = yaml.safe_load(f) or {}
+            if role_id in all_memory:
+                self.scope_memories[role_id] = all_memory[role_id]
+                return all_memory[role_id]
+        return ""

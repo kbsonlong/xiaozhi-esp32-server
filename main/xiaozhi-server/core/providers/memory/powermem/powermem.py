@@ -147,7 +147,8 @@ class MemoryProvider(MemoryProviderBase):
             logger.bind(tag=TAG).debug(f"Detailed error: {traceback.format_exc()}")
             self.use_powermem = False
 
-    async def save_memory(self, msgs, session_id=None):
+    async def save_memory(self, msgs, session_id=None, role_id=None,
+                          speaker=None):
         """
         Save conversation messages to PowerMem.
 
@@ -155,6 +156,7 @@ class MemoryProvider(MemoryProviderBase):
             msgs: List of message objects with 'role' and 'content' attributes
 
             session_id: Session identifier (optional, for compatibility)
+            role_id: 可选记忆 scope（如 ``{device_id}:{speaker}``），缺省回落设备级
 
         Returns:
             Result from PowerMem API or None if failed
@@ -162,12 +164,22 @@ class MemoryProvider(MemoryProviderBase):
         try:
             if self.use_powermem and self.memory_client is not None and len(msgs) >= 2:
                 # Format the content as a message list for PowerMem
+                # 个人 scope 只写该说话人的 user 轮次及其 assistant 回复，
+                # 避免他人对话泄漏进个人记忆；设备级保持全量
+                personal = role_id is not None
+                keep = True
                 messages = []
                 for message in msgs:
                     if message.role == "system":
                         continue
 
                     content = message.content
+
+                    if personal and message.role == "user":
+                        msg_speaker = getattr(message, "speaker", None)
+                        keep = bool(speaker) and (msg_speaker or "") == speaker
+                    if personal and not keep:
+                        continue
 
                     # Extract content from JSON format if present (for ASR with emotion/language tags)
                     # Same logic as in query_memory method
@@ -188,13 +200,13 @@ class MemoryProvider(MemoryProviderBase):
                     result = await asyncio.to_thread(
                         self.memory_client.add,
                         messages=messages,
-                        user_id=self.role_id
+                        user_id=self._scope_key(role_id)
                     )
                 else:
                     # AsyncMemory uses async add
                     result = await self.memory_client.add(
                         messages=messages,
-                        user_id=self.role_id
+                        user_id=self._scope_key(role_id)
                     )
 
                 logger.bind(tag=TAG).debug(f"Save memory result: {result}")
@@ -215,7 +227,7 @@ class MemoryProvider(MemoryProviderBase):
 
         return None
 
-    async def query_memory(self, query: str) -> str:
+    async def query_memory(self, query: str, role_id=None) -> str:
         """
         Query memories from PowerMem based on similarity search.
 
@@ -229,6 +241,7 @@ class MemoryProvider(MemoryProviderBase):
             logger.bind(tag=TAG).warning("PowerMem is not available, skipping query_memory")
             return ""
 
+        scope_key = self._scope_key(role_id)
         try:
             if not getattr(self, "role_id", None):
                 logger.bind(tag=TAG).debug("No role_id set, returning empty memory")
@@ -249,7 +262,7 @@ class MemoryProvider(MemoryProviderBase):
 
             # If user profile mode is enabled, include user profile in results
             if self.enable_user_profile:
-                profile = await self.get_user_profile()
+                profile = await self.get_user_profile(scope_key)
                 if profile:
                     result_parts.append(f"【用户画像】\n{profile}")
 
@@ -259,14 +272,14 @@ class MemoryProvider(MemoryProviderBase):
                 results = await asyncio.to_thread(
                     self.memory_client.search,
                     query=search_query,
-                    user_id=self.role_id,
+                    user_id=scope_key,
                     limit=30
                 )
             else:
                 # AsyncMemory uses async search
                 results = await self.memory_client.search(
                     query=search_query,
-                    user_id=self.role_id,
+                    user_id=scope_key,
                     limit=30
                 )
 
@@ -319,7 +332,7 @@ class MemoryProvider(MemoryProviderBase):
             logger.bind(tag=TAG).debug(f"Detailed error: {traceback.format_exc()}")
             return ""
 
-    async def get_user_profile(self) -> str:
+    async def get_user_profile(self, role_id=None) -> str:
         """
         Get user profile from PowerMem (only available in UserMemory mode).
 
@@ -339,10 +352,14 @@ class MemoryProvider(MemoryProviderBase):
             logger.bind(tag=TAG).debug("User profile mode is not enabled")
             return ""
 
-        # Return cached profile content if available (fast path)
-        if self.last_profile_content:
+        scope_key = self._scope_key(role_id)
+        # Per-scope profile cache（原单值缓存在多说话人 scope 下会串人）
+        if not hasattr(self, "_profile_cache"):
+            self._profile_cache = {}
+        cached = self._profile_cache.get(scope_key)
+        if cached:
             logger.bind(tag=TAG).debug("Returning cached user profile")
-            return self.last_profile_content
+            return cached
 
         # Cache is empty, fetch from PowerMem SDK
         logger.bind(tag=TAG).info("Cache miss, fetching user profile from PowerMem SDK")
@@ -350,7 +367,7 @@ class MemoryProvider(MemoryProviderBase):
             # Call UserMemory.profile() to get profile data
             profile_data = await asyncio.to_thread(
                 self.memory_client.profile,
-                self.role_id
+                scope_key
             )
 
             if not profile_data:
@@ -360,19 +377,21 @@ class MemoryProvider(MemoryProviderBase):
             # Try to use profile_content first
             profile_content = profile_data.get("profile_content")
             if profile_content:
-                # Update cache with fetched profile_content
+                self._profile_cache[scope_key] = profile_content
                 self.last_profile_content = profile_content
-                logger.bind(tag=TAG).info(f"Successfully fetched and cached user profile from profile_content (length: {len(self.last_profile_content)})")
-                return self.last_profile_content
+                logger.bind(tag=TAG).info(f"Successfully fetched and cached user profile (length: {len(profile_content)})")
+                return profile_content
 
             # If profile_content is empty, fallback to topics
             topics = profile_data.get("topics")
             if topics:
                 import json
                 # Serialize topics dict to JSON string for structured profile
-                self.last_profile_content = json.dumps(topics, ensure_ascii=False, indent=2)
-                logger.bind(tag=TAG).info(f"Successfully fetched and cached user profile from topics (length: {len(self.last_profile_content)})")
-                return self.last_profile_content
+                topics_json = json.dumps(topics, ensure_ascii=False, indent=2)
+                self._profile_cache[scope_key] = topics_json
+                self.last_profile_content = topics_json
+                logger.bind(tag=TAG).info(f"Successfully fetched and cached user profile from topics (length: {len(topics_json)})")
+                return topics_json
 
             # Both profile_content and topics are empty
             logger.bind(tag=TAG).warning("PowerMem SDK returned profile with empty profile_content and topics")
@@ -382,4 +401,3 @@ class MemoryProvider(MemoryProviderBase):
             logger.bind(tag=TAG).error(f"Failed to fetch user profile from SDK: {str(e)}")
             logger.bind(tag=TAG).debug(f"Detailed error: {traceback.format_exc()}")
             return ""
-

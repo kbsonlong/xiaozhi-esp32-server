@@ -316,17 +316,32 @@ class ConnectionHandler:
 
             # 守护线程2：走老流程记忆保存（仅记忆，不含标题）
             if self.memory:
+                # 连接关闭时按说话人分组保存：已识别说话人各存个人记忆
+                # （{device_id}:{speaker}），未识别的对话走设备级共享桶；
+                # 每条对话只落入一个记忆桶，多说话人互不混存
+                personal_groups, shared_msgs = self._split_dialogue_by_speaker()
+
                 # 使用线程池异步保存记忆
                 def save_memory_task():
+                    # 创建新事件循环（避免与主循环冲突）
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
                     try:
-                        # 创建新事件循环（避免与主循环冲突）
-                        loop = asyncio.new_event_loop()
-                        asyncio.set_event_loop(loop)
-                        loop.run_until_complete(
-                            self.memory.save_memory(
-                                self.dialogue.dialogue, self.session_id
+                        for speaker_name, group_msgs in personal_groups:
+                            scope = f"{self.device_id}:{speaker_name}"
+                            loop.run_until_complete(
+                                self.memory.save_memory(
+                                    group_msgs, self.session_id,
+                                    role_id=scope, speaker=speaker_name,
+                                )
                             )
-                        )
+                        # 设备级：仅当存在无主消息时保存，避免他人对话重复混入
+                        if shared_msgs:
+                            loop.run_until_complete(
+                                self.memory.save_memory(
+                                    shared_msgs, self.session_id
+                                )
+                            )
                     except Exception as e:
                         self.logger.bind(tag=TAG).error(f"保存记忆失败: {e}")
                     finally:
@@ -1199,6 +1214,97 @@ class ConnectionHandler:
         """本任务对应的轮次已被取消或被新轮次取代。"""
         return self.client_abort or current_sentence_id != self.sentence_id
 
+    def _speaker_display_name(self, speaker):
+        """规整说话人名：声纹快照对象或纯名字字符串 → 有效名字或 None。
+        scope key 不做解析（设备 ID 可能含冒号），展示名始终从这里取。"""
+        name = getattr(speaker, "name", None)
+        if not isinstance(name, str):
+            name = speaker if isinstance(speaker, str) else ""
+        name = (name or "").strip()
+        return name if name and name != UNKNOWN_SPEAKER_NAME else None
+
+    def _personal_memory_scope(self, speaker):
+        """个人记忆 scope key：仅已识别说话人返回（``{device_id}:{speaker}``），
+        未识别返回 None（回落设备级共享记忆）。scope key 为不透明字符串，
+        Provider 侧不做解析。"""
+        name = self._speaker_display_name(speaker)
+        if not name:
+            return None
+        return f"{self.device_id}:{name}"
+
+    def _query_turn_memory(self, query, speaker):
+        """本轮记忆查询：已识别说话人时双层合并（个人优先 + 设备共享），
+        未识别时仅查设备级——与旧单层查询行为一致。"""
+        if self.memory is None or not query:
+            return None
+        scope = self._personal_memory_scope(speaker)
+
+        def _fetch(role_id):
+            future = asyncio.run_coroutine_threadsafe(
+                self.memory.query_memory(query, role_id=role_id), self.loop
+            )
+            try:
+                return future.result()
+            except Exception as e:
+                self.logger.bind(tag=TAG).error(
+                    f"查询记忆失败(scope={role_id or 'device'}): {e}"
+                )
+                return None
+
+        if not scope:
+            return _fetch(None)
+        speaker_name = self._speaker_display_name(speaker) or ""
+        personal = _fetch(scope)
+        shared = _fetch(None)
+        sections = []
+        if personal:
+            sections.append(
+                f'<speaker_memory speaker="{speaker_name}">\n'
+                f"{personal}\n</speaker_memory>"
+            )
+        if shared:
+            sections.append(f"<shared_memory>\n{shared}\n</shared_memory>")
+        return "\n".join(sections) if sections else None
+
+    def _split_dialogue_by_speaker(self):
+        """连接关闭时把对话按说话人分组。
+
+        返回 (personal_groups, shared_msgs)：已识别说话人的轮次组
+        ``[(speaker, [messages...])]`` 与无主消息（未识别说话人的对话）。
+        两个集合互斥，保证每条对话只落入一个记忆桶；tool 消息与 system
+        不参与分组。无 speaker 标记的合成 user 提示（如强制收敛提示）
+        并入当前说话人组，视为其轮次的延续。
+        """
+        personal_groups = []
+        shared_msgs = []
+        current = None  # (speaker, [messages]) 正在收集的说话人组
+        groups_by_name = {}  # 同一说话人的多轮发言合并进同一组（按首现顺序）
+        for m in self.dialogue.dialogue:
+            if m.role == "system":
+                continue
+            if m.role == "tool":
+                continue
+            if m.role == "user":
+                spk = (getattr(m, "speaker", None) or "").strip()
+                if spk and spk != UNKNOWN_SPEAKER_NAME:
+                    if spk in groups_by_name:
+                        current = groups_by_name[spk]
+                        current[1].append(m)
+                    else:
+                        current = (spk, [m])
+                        personal_groups.append(current)
+                        groups_by_name[spk] = current
+                elif current is not None:
+                    current[1].append(m)
+                else:
+                    shared_msgs.append(m)
+                continue
+            if current is not None:
+                current[1].append(m)
+            else:
+                shared_msgs.append(m)
+        return personal_groups, shared_msgs
+
     def chat(self, query, depth=0, speaker=None, current_sentence_id=None):
         # speaker: 本轮声纹身份快照，随工具调用下传；只有顶层调用（depth=0）
         # 是轮次所有者（生成并登记 sentence_id），递归任务必须沿用传入的原始轮次
@@ -1220,7 +1326,10 @@ class ConnectionHandler:
 
         # 为最顶层时新建会话ID和发送FIRST请求
         if depth == 0:
-            self.dialogue.put(Message(role="user", content=query))
+            # 打上本轮声纹说话人标记，供连接关闭时按说话人分组保存记忆
+            self.dialogue.put(
+                Message(role="user", content=query, speaker=speaker)
+            )
             self.tts.tts_text_queue.put(
                 TTSMessageDTO(
                     sentence_id=current_sentence_id,
@@ -1265,18 +1374,17 @@ class ConnectionHandler:
         try:
             # 使用带记忆的对话
             memory_str = None
-            # 仅当query非空（代表用户询问）时查询记忆
+            # 仅当query非空（代表用户询问）时查询记忆；
+            # 已识别说话人走个人+设备双层合并，未识别仅查设备级
             if self.memory is not None and query:
-                future = asyncio.run_coroutine_threadsafe(
-                    self.memory.query_memory(query), self.loop
-                )
-                memory_str = future.result()
+                memory_str = self._query_turn_memory(query, speaker)
 
             if self._turn_cancelled(current_sentence_id):
                 return True
 
-            # 仅在该说话人首次出现时把身份注入 system，之后靠对话历史首轮保留，
-            # 避免每轮在 system 重复出现名字诱导模型反复称呼
+            # 仅在该说话人首次出现时把身份并入本轮尾部 user 消息（不触碰
+            # system 前缀），之后靠对话历史首轮保留，避免每轮重复出现名字
+            # 诱导模型反复称呼
             speaker_for_system = None
             # 展示名只取本轮数据（声纹快照 → query JSON），不读并发下会被覆盖的连接态
             cs = ""
