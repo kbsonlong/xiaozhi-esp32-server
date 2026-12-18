@@ -635,8 +635,9 @@ LLM:
   DeepAgentLLM:
     type: deepagent
     # 底层模型走 OpenAI 兼容端点（本地网关/云服务均可）
-    url: http://127.0.0.1:8000/v1
-    model_name: qwen-flash
+    # 线上：经 magpie 网关使用智谱 GLM-5.3（workbuddy-ai/glm-5.3，2026-12-18 切换）
+    url: http://127.0.0.1:3425/v1
+    model_name: workbuddy-ai/glm-5.3
     api_key: 你的LLM API密钥
     temperature: 0.7
     # agent 循环步数上限：语音回合预算内限 1-2 次工具调用（快慢分流，耗尽自动转慢通路）
