@@ -17,6 +17,7 @@ from core.providers.asr.dto.dto import InterfaceType
 from core.handle.receiveAudioHandle import startToChat
 from core.handle.reportHandle import enqueue_asr_report
 from core.utils.util import remove_punctuation_and_length, tail_bytes
+from core.utils.dataset_recorder import record_utterance_async
 from core.utils.voiceprint_provider import SpeakerIdentification
 from core.handle.receiveAudioHandle import handleAudioMessage
 from typing import Optional, Tuple, List, NamedTuple, TYPE_CHECKING
@@ -173,6 +174,9 @@ class ASRProviderBase(ABC):
                 # 构建包含说话人信息的JSON字符串
                 enhanced_text = self._build_enhanced_text(raw_text, speaker_name)
                 content_for_length_check = raw_text
+
+            # 评测数据集持久化 (后台线程落盘, 内部吞异常, 不影响对话主链路)
+            record_utterance_async(conn, combined_pcm_data, raw_text, speaker_name)
 
             # 性能监控
             total_time = time.monotonic() - total_start_time

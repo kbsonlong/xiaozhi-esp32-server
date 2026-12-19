@@ -1244,3 +1244,7 @@ TTS:
     # speed: 50  # 语速：0-100
     # pitch: 50  # 语调：0-100
     # language: "中文"  # 指定输出语种,如:中文、英语、日语、韩语等,请根据所选音色支持的语言进行设置,不填则默认为中文
+
+dataset_recorder:
+  enable: true
+  save_dir: data/dataset

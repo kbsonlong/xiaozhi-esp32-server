@@ -81,6 +81,9 @@ async def get_config_from_api_async(config):
     # 如果服务器没有prompt_template，则从本地配置读取
     if not config_data.get("prompt_template"):
         config_data["prompt_template"] = config.get("prompt_template")
+    # 本地运维配置白名单回填: 评测数据集持久化 (dataset_recorder) 不经管理平台下发
+    if config.get("dataset_recorder"):
+        config_data["dataset_recorder"] = config["dataset_recorder"]
     return config_data
 
 
