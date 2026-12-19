@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import base64
 import asyncio
 import functools
@@ -50,13 +51,20 @@ class ManageApiClient:
         if not cls.config:
             raise Exception("manager-api配置错误")
 
-        if not cls.config.get("url") or not cls.config.get("secret"):
-            raise Exception("manager-api的url或secret配置错误")
+        secret = cls.config.get("secret")
+        secret_file = cls.config.get("secret_file")
+        if secret_file:
+            try:
+                secret = Path(secret_file).expanduser().read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise Exception("manager-api的secret_file不可读") from exc
+        if not cls.config.get("url") or not isinstance(secret, str) or not secret:
+            raise Exception("manager-api的url或secret/secret_file配置错误")
 
-        if "你" in cls.config.get("secret"):
+        if "你" in secret:
             raise Exception("请先配置manager-api的secret")
 
-        cls._secret = cls.config.get("secret")
+        cls._secret = secret
         cls.max_retries = cls.config.get("max_retries", 6)  # 最大重试次数
         cls.retry_delay = cls.config.get("retry_delay", 10)  # 初始重试延迟(秒)
         # 不在这里创建 AsyncClient，延迟到实际使用时创建
@@ -73,6 +81,8 @@ class ManageApiClient:
                 raise Exception("ManageApiClient已关闭，不再创建新的HTTP客户端")
             base_url = cls.config.get("url")
             secret = cls._secret
+            if not isinstance(secret, str) or not secret:
+                raise Exception("manager-api配置错误")
             timeout = cls.config.get("timeout", 30)
         return httpx.AsyncClient(
             base_url=base_url,
